@@ -9,6 +9,7 @@ import LoginPage from "./pages/LoginPage";
 import NotificationsPage from "./pages/NotificationsPage";
 import RequestVisitPage from "./pages/RequestVisitPage";
 import ScannerPage from "./pages/ScannerPage";
+import VisitorPortalPage from "./pages/VisitorPortalPage";
 import VisitsPage from "./pages/VisitsPage";
 
 export default function App() {
@@ -17,6 +18,8 @@ export default function App() {
   const [authView, setAuthView] = useState("login"); // 'login' | 'request'
   const [page, setPage] = useState("dashboard");
   const [unreadCount, setUnreadCount] = useState(0);
+
+  const defaultPageForRole = (role) => (role === "visitor" ? "visitor_visits" : "dashboard");
 
   const refreshUnread = useCallback(async () => {
     try {
@@ -36,6 +39,7 @@ export default function App() {
     api("/auth/me")
       .then((me) => {
         setUser(me);
+        setPage(defaultPageForRole(me.role));
         refreshUnread();
       })
       .catch(() => setToken(null))
@@ -45,7 +49,7 @@ export default function App() {
   const handleLogin = (accessToken, profile) => {
     setToken(accessToken);
     setUser(profile);
-    setPage("dashboard");
+    setPage(defaultPageForRole(profile.role));
     refreshUnread();
   };
 
@@ -65,6 +69,20 @@ export default function App() {
       return <RequestVisitPage onBackToLogin={() => setAuthView("login")} />;
     }
     return <LoginPage onLogin={handleLogin} onOpenRequest={() => setAuthView("request")} />;
+  }
+
+  if (user.role === "visitor") {
+    return (
+      <Layout user={user} page={page} onNavigate={setPage} onLogout={handleLogout} unreadCount={unreadCount}>
+        {page === "notifications" ? (
+          <NotificationsPage onChange={refreshUnread} />
+        ) : page === "visitor_request" ? (
+          <VisitorPortalPage user={user} mode="request" onNavigate={setPage} onChange={refreshUnread} />
+        ) : (
+          <VisitorPortalPage user={user} mode="visits" onNavigate={setPage} onChange={refreshUnread} />
+        )}
+      </Layout>
+    );
   }
 
   if (page === "request") {

@@ -34,7 +34,7 @@ def get_current_user(
             FROM users u
             LEFT JOIN employees e ON e.user_id = u.id
             LEFT JOIN visitors vis ON vis.user_id = u.id
-            WHERE u.id = ?
+            WHERE u.id = %s
             """,
             (user_id,),
         ).fetchone()

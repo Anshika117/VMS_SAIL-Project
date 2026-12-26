@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import jsQR from "jsqr";
 import { api } from "../api";
 
 export default function ScannerPage({ onScan }) {
@@ -10,7 +11,9 @@ export default function ScannerPage({ onScan }) {
   const [scanning, setScanning] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
   const videoRef = useRef(null);
+  const canvasRef = useRef(null);
   const streamRef = useRef(null);
+  const fileRef = useRef(null);
 
   const stopCamera = () => {
     if (streamRef.current) {
@@ -42,37 +45,74 @@ export default function ScannerPage({ onScan }) {
     }
   };
 
+  const handleImageUpload = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setError("");
+    setResult(null);
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = async () => {
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0);
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const code = jsQR(imageData.data, imageData.width, imageData.height);
+        if (!code?.data) {
+          setError("No QR code found in the selected image.");
+          return;
+        }
+        setToken(code.data);
+        await submitScan(code.data);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      setError("Could not read the selected image file.");
+    };
+    img.src = url;
+  };
+
   const startCamera = async () => {
     setError("");
-    if (!("BarcodeDetector" in window)) {
-      setError("Camera QR decoding is not supported in this browser. Paste the token or use a USB QR scanner.");
-      return;
-    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
       streamRef.current = stream;
       setCameraActive(true);
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
+      // Wait a tick for the video element to mount
+      requestAnimationFrame(async () => {
+        if (!videoRef.current || !streamRef.current) return;
+        videoRef.current.srcObject = streamRef.current;
         await videoRef.current.play();
-      }
-      const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
-      const tick = async () => {
-        if (!streamRef.current || !videoRef.current) return;
-        try {
-          const codes = await detector.detect(videoRef.current);
-          if (codes.length > 0 && codes[0].rawValue) {
-            setToken(codes[0].rawValue);
-            stopCamera();
-            await submitScan(codes[0].rawValue);
-            return;
+
+        const tick = async () => {
+          if (!streamRef.current || !videoRef.current) return;
+          const video = videoRef.current;
+          const canvas = canvasRef.current;
+          if (video.readyState === video.HAVE_ENOUGH_DATA && canvas) {
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            const ctx = canvas.getContext("2d");
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const code = jsQR(imageData.data, imageData.width, imageData.height);
+            if (code?.data) {
+              setToken(code.data);
+              stopCamera();
+              await submitScan(code.data);
+              return;
+            }
           }
-        } catch {
-          // keep polling
-        }
+          requestAnimationFrame(tick);
+        };
         requestAnimationFrame(tick);
-      };
-      requestAnimationFrame(tick);
+      });
     } catch (err) {
       setError(`Unable to start camera: ${err.message}`);
       stopCamera();
@@ -125,11 +165,11 @@ export default function ScannerPage({ onScan }) {
           </div>
 
           <div className="field">
-            <label>QR Pass Token (paste or scan via handheld reader)</label>
+            <label>QR Pass Token (scan via camera, upload QR PNG, or paste token)</label>
             <input
               value={token}
               onChange={(e) => setToken(e.target.value)}
-              placeholder="Paste raw token from approved QR pass..."
+              placeholder="Scan QR pass or paste token..."
               className="mono"
               required
             />
@@ -139,6 +179,16 @@ export default function ScannerPage({ onScan }) {
             <button className="btn" disabled={scanning}>
               {scanning ? "Verifying..." : "Verify & Record Scan"}
             </button>
+            <button type="button" className="btn btn-outline" onClick={() => fileRef.current?.click()}>
+              Upload QR Image
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/*"
+              style={{ display: "none" }}
+              onChange={handleImageUpload}
+            />
             {!cameraActive ? (
               <button type="button" className="btn btn-outline" onClick={startCamera}>
                 Scan with Camera
@@ -159,6 +209,7 @@ export default function ScannerPage({ onScan }) {
             playsInline
           />
         )}
+        <canvas ref={canvasRef} style={{ display: "none" }} />
       </div>
     </div>
   );

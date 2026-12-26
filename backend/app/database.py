@@ -1,27 +1,113 @@
-"""SQLite helpers with strict foreign key enforcement on every connection."""
+"""Database layer supporting Supabase PostgreSQL (primary via DATABASE_URL) and local SQLite fallback."""
 
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
-from .config import DB_PATH
+from .config import DATABASE_URL, DB_PATH
 
-SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
+SQLITE_SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
+POSTGRES_SCHEMA_PATH = Path(__file__).resolve().parent / "schema_postgres.sql"
 
 
-def connect(db_path: Path | None = None) -> sqlite3.Connection:
+def _normalize_postgres_url(url: str) -> str:
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://") :]
+    return url
+
+
+def is_postgres_configured(url: str | None = None) -> bool:
+    candidate = (DATABASE_URL if url is None else url).strip().lower()
+    return candidate.startswith("postgresql://") or candidate.startswith("postgres://")
+
+
+def is_unique_violation(exc: Exception) -> bool:
+    """Detect UNIQUE constraint violations across both PostgreSQL (23505) and SQLite."""
+    if getattr(exc, "sqlstate", None) == "23505":
+        return True
+    msg = str(exc).lower()
+    return "unique constraint failed" in msg or "duplicate key value violates unique constraint" in msg
+
+
+def _pg_to_sqlite_placeholders(sql: str) -> str:
+    """Translate PostgreSQL '%s' placeholders to SQLite '?' placeholders outside single-quoted literals."""
+    out: list[str] = []
+    in_single = False
+    i = 0
+    length = len(sql)
+    while i < length:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            # Escaped single quote ('') inside string literal
+            if in_single and i + 1 < length and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_single = not in_single
+            i += 1
+            continue
+        if not in_single and ch == "%" and i + 1 < length and sql[i + 1] == "s":
+            out.append("?")
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class _SqliteCompatConn:
+    """Thin adapter so PostgreSQL-style '%s' queries also run cleanly against SQLite for local dev/tests."""
+
+    def __init__(self, raw: sqlite3.Connection) -> None:
+        self._raw = raw
+
+    def execute(self, sql: str, params: Any = ()):
+        return self._raw.execute(_pg_to_sqlite_placeholders(sql), params)
+
+    def executemany(self, sql: str, seq_of_params: Any):
+        return self._raw.executemany(_pg_to_sqlite_placeholders(sql), seq_of_params)
+
+    def executescript(self, script: str):
+        return self._raw.executescript(script)
+
+    def commit(self) -> None:
+        self._raw.commit()
+
+    def rollback(self) -> None:
+        self._raw.rollback()
+
+    def close(self) -> None:
+        self._raw.close()
+
+
+def _connect_postgres(url: str):
+    import psycopg
+    from psycopg.rows import dict_row
+
+    normalized = _normalize_postgres_url(url)
+    return psycopg.connect(normalized, row_factory=dict_row)
+
+
+def _connect_sqlite(db_path: Path | None = None) -> _SqliteCompatConn:
     target = Path(db_path or DB_PATH)
     target.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(target), check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+    raw = sqlite3.connect(str(target), check_same_thread=False)
+    raw.row_factory = sqlite3.Row
+    raw.execute("PRAGMA foreign_keys = ON;")
+    return _SqliteCompatConn(raw)
+
+
+def connect(db_path: Path | None = None):
+    if db_path is None and is_postgres_configured():
+        return _connect_postgres(DATABASE_URL)
+    return _connect_sqlite(db_path)
 
 
 @contextmanager
-def get_db(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
-    """Yield a transactional SQLite connection; commit on success, rollback on error."""
+def get_db(db_path: Path | None = None) -> Iterator[Any]:
+    """Yield a transactional DB connection; commit on success, rollback on error."""
     conn = connect(db_path)
     try:
         yield conn
@@ -45,7 +131,7 @@ def _column_names(conn: sqlite3.Connection, table_name: str) -> set[str]:
     return {row["name"] for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
 
 
-def migrate_db(db_path: Path | None = None) -> None:
+def migrate_sqlite_db(db_path: Path | None = None) -> None:
     """Safely and idempotently upgrade an existing SQLite DB for the Visitor Portal schema."""
     target = Path(db_path or DB_PATH)
     if not target.exists():
@@ -145,11 +231,21 @@ def migrate_db(db_path: Path | None = None) -> None:
         conn.close()
 
 
+# Keep legacy alias so any existing import continues working.
+migrate_db = migrate_sqlite_db
+
+
 def init_db(db_path: Path | None = None) -> None:
+    if db_path is None and is_postgres_configured():
+        schema_sql = POSTGRES_SCHEMA_PATH.read_text(encoding="utf-8")
+        with get_db() as conn:
+            conn.execute(schema_sql)
+        return
+
     # Run migration BEFORE schema.sql so new indexes (e.g. idx_visitors_user_id)
-    # don't fail on older databases that don't yet have the column.
-    migrate_db(db_path)
-    schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+    # don't fail on older SQLite databases that don't yet have the column.
+    migrate_sqlite_db(db_path)
+    schema_sql = SQLITE_SCHEMA_PATH.read_text(encoding="utf-8")
     with get_db(db_path) as conn:
         conn.executescript(schema_sql)
         conn.execute("PRAGMA foreign_keys = ON;")

@@ -4,6 +4,7 @@ __pycache__/
 *.py[cod]
 *.db
 *.db-journal
+*.db.bak
 *.sqlite3
 .pytest_cache/
 

@@ -1,56 +1,44 @@
 # VMS — SAIL Visitor Management System
 
-A clean, concise, working full-stack **Visitor Management System** built around a normalized **9-table relational database** (`users`, `departments`, `employees`, `visitors`, `visits`, `availability_logs`, `qr_passes`, `scan_events`, `notifications`).
+A clean, concise full-stack **Visitor Management System** built around a normalized **9-table relational database** (`users`, `departments`, `employees`, `visitors`, `visits`, `availability_logs`, `qr_passes`, `scan_events`, `notifications`).
 
-> See [DECISIONS.md](./DECISIONS.md) for detailed feedback on the initial database design and the reasoning behind every architectural, schema, and security decision.
+> See [DECISIONS.md](./DECISIONS.md) for detailed feedback on the database design and the reasoning behind every architectural, schema, and security decision.
 
 ## Stack
-- **Backend:** Python + FastAPI + SQLite (`PRAGMA foreign_keys = ON`) — interactive API docs at `/docs`
-- **Frontend:** React + Vite (`frontend/`) — clean modular SPA proxying `/api` to the backend
-- **Database Schema:** Plain SQL DDL in [backend/app/schema.sql](./backend/app/schema.sql) so every PK, FK, `UNIQUE`, `CHECK`, and index is easy to inspect and explain.
+- **Backend:** Python + FastAPI (`backend/app/main.py`) — interactive API docs at `/docs`
+- **Database:** **Supabase PostgreSQL** (`psycopg` + `backend/app/schema_postgres.sql`) via `DATABASE_URL`, with automatic local SQLite fallback (`backend/vms.db`) when `DATABASE_URL` is unset for offline dev/tests
+- **Frontend:** React + Vite (`frontend/`) — role-based SPA for **Visitor**, **Employee**, **Security**, and **Admin**
+- **QR Security:** Dedicated `VMS_QR_SECRET_KEY`, HMAC-SHA256 derivation with per-pass random `pass_nonce`, and SHA-256 `token_hash` stored in `qr_passes` (raw QR tokens are never stored in plaintext)
 
-## Project Layout
-```text
-vms-sail/
-├── DECISIONS.md          # Every design decision & why (plus feedback on initial 9-table schema)
-├── README.md
-├── backend/
-│   ├── requirements.txt
-│   ├── app/
-│   │   ├── schema.sql    # All 9 tables + constraints + indexes
-│   │   ├── config.py     # Env-based settings
-│   │   ├── database.py   # SQLite connection helper + PRAGMA foreign_keys = ON
-│   │   ├── security.py   # PBKDF2 password hashing, JWT, QR token & SHA-256 hash
-│   │   ├── deps.py       # Auth + role-based access control
-│   │   ├── seed.py       # Idempotent demo seed data
-│   │   └── main.py       # FastAPI routes
-│   └── tests/
-│       └── test_vms.py   # API workflow + DB constraint tests
-└── frontend/
-    ├── package.json
-    ├── vite.config.js
-    └── src/
-        ├── App.jsx
-        ├── api.js
-        ├── styles.css
-        ├── components/   # Layout, QrModal
-        └── pages/        # Login, RequestVisit, Dashboard, Visits, Scanner, Availability, Audit, Admin, Notifications
+## Quick Start (Supabase PostgreSQL)
+
+### 1. Configure Environment Variables
+Copy `backend/.env.example` to `backend/.env` and fill in your Supabase connection string and two **different** random secrets:
+```env
+DATABASE_URL=postgresql://postgres.<project-ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require
+VMS_SECRET_KEY=<long-random-jwt-secret>
+VMS_QR_SECRET_KEY=<different-long-random-qr-secret>
 ```
+> **Never commit `backend/.env` or hardcode secrets.**
 
-## Quick Start
-
-### 1. Start the Backend (Port 8000)
+### 2. Install Backend Dependencies & Migrate Existing Data
 ```powershell
 cd backend
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8000
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe migrate_sqlite_to_postgres.py
 ```
-On first startup, the database (`backend/vms.db`) is automatically initialized from `schema.sql` and seeded with sample records.
-Open `http://127.0.0.1:8000/docs` for interactive Swagger documentation.
+`migrate_sqlite_to_postgres.py` creates all 9 tables in Supabase from `schema_postgres.sql`, copies existing records from `backend/vms.db` preserving exact IDs (idempotent via `ON CONFLICT (id) DO NOTHING`), and resets every PostgreSQL identity sequence.
 
-### 2. Start the Frontend (Port 5173)
+*(You can also paste `backend/app/schema_postgres.sql` directly into the Supabase SQL Editor if you prefer creating tables manually.)*
+
+### 3. Start the Backend (Port 8000)
+```powershell
+cd backend
+.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
+```
+Check `http://127.0.0.1:8000/api/health` — it reports `"database": "postgres"` when `DATABASE_URL` is active (or `"sqlite"` in local fallback mode). Swagger docs are at `http://127.0.0.1:8000/docs`.
+
+### 4. Start the Frontend (Port 5173)
 Open a second terminal:
 ```powershell
 cd frontend
@@ -59,7 +47,7 @@ npm run dev
 ```
 Open `http://localhost:5173`.
 
-## Demo Accounts
+## Demo Staff Accounts
 | Role | Email | Password |
 |------|-------|----------|
 | **Admin** | `admin@sail.local` | `Admin@123` |
@@ -68,20 +56,24 @@ Open `http://localhost:5173`.
 | **Employee** | `amit.verma@sail.local` | `Employee@123` |
 | **Security** | `security@sail.local` | `Security@123` |
 
-## Running Backend Tests
+Visitors can self-register directly from the **Visitor Register** tab on the login page and sign in using either their **email or phone number** (note: email/SMS OTP verification is not configured in local mode).
+
+## End-to-End Demo Flow
+1. **Visitor:** Open `http://localhost:5173` → **Visitor Register** → create an account → **Request Visit** → submit a request (shows **Pending** in **My Visits & QR**).
+2. **Employee:** Sign in as the selected host → **Visits & QR** → click **Approve & QR** (employee modal still shows QR, copyable token, Download PNG, Print Pass, Reissue QR, Cancel).
+3. **Visitor:** Refresh **My Visits & QR** → the approved visit automatically shows **View / Download QR Pass** (with expiry, Download PNG, Print Pass — raw token text hidden).
+4. **Security:** Sign in as **Security Gate** → **Gate Scanner** → upload the downloaded QR PNG, scan via webcam, or paste token:
+   - First **Entry** scan → `ALLOWED`
+   - Duplicate **Entry** scan → `DENIED`
+   - **Exit** scan → `ALLOWED`
+   - Re-scan after exit / revoked / expired / forged token → `DENIED` (all logged in **Scan Audit**).
+
+## Running Automated Tests
 ```powershell
 cd backend
 .venv\Scripts\python.exe -m pytest -v
 ```
-Tests verify:
-- Full visit lifecycle: public request → approval → SHA-256 QR pass generation → entry scan → duplicate entry denial → exit scan → unknown/forged token denial logged with `qr_pass_id = NULL`
-- Returning visitor deduplication by unique `phone`
-- Atomic updates between `employees.current_availability` and `availability_logs`
-- Real SQLite enforcement of `FOREIGN KEY`, `CHECK`, and `expires_at > generated_at` constraints
-
-## End-to-End Demo Flow
-1. Click **Visitor Form** on the login page and submit a visit request.
-2. Sign in as **Employee (Rajesh)** → open **Visits & QR** → click **Approve & QR**. Copy the raw token from the QR pass modal.
-3. Update your status under **Availability** and confirm the immutable entry appears in `availability_logs`.
-4. Sign in as **Security Gate** → open **Gate Scanner** → paste the raw token and record **Entry**, then try **Entry** again (denied!), then **Exit** (allowed!), then paste a fake token (denied and audited!).
-5. Check **Scan Audit** and **Notifications** to verify the full audit trail.
+Tests run against an isolated temporary SQLite DB using PostgreSQL-style `%s` queries and verify:
+- Full visit/QR/scan lifecycle (entry, duplicate denial, exit, post-exit denial, forged token logged with `qr_pass_id = NULL`)
+- Visitor registration, phone normalization, login by phone, account-hijack prevention (`409`), cross-visitor isolation (`404`/`[]`), RBAC (`403`), QR-only-after-approval, HMAC QR retrieval without exposing `raw_token`, reissue invalidation, cancel revocation, rejection `decision_note`
+- Expired QR denial, `%s` → `?` translator correctness, returning visitor deduplication, availability logs, future-date QR expiry, past-date rejection, and real DB constraints.

@@ -7,7 +7,9 @@ const NAV_ITEMS = [
   { id: "availability", label: "Availability", roles: ["admin", "employee", "security"] },
   { id: "audit", label: "Scan Audit", roles: ["admin", "security"] },
   { id: "admin", label: "Directory", roles: ["admin"] },
-  { id: "notifications", label: "Notifications", roles: ["admin", "employee", "security"] },
+  { id: "visitor_visits", label: "My Visits & QR", roles: ["visitor"] },
+  { id: "visitor_request", label: "Request Visit", roles: ["visitor"] },
+  { id: "notifications", label: "Notifications", roles: ["admin", "employee", "security", "visitor"] },
   { id: "request", label: "Public Request Form", roles: ["admin", "employee", "security"] },
 ];
 
@@ -21,7 +23,7 @@ export default function Layout({ user, page, onNavigate, onLogout, unreadCount, 
           <div className="brand-mark">VS</div>
           <div>
             <h1>VMS SAIL</h1>
-            <span>Visitor Management</span>
+            <span>{user.role === "visitor" ? "Visitor Portal" : "Visitor Management"}</span>
           </div>
         </div>
 

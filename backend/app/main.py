@@ -1,7 +1,7 @@
 """FastAPI backend for the Visitor Management System (SAIL Project)."""
 
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, status
@@ -9,11 +9,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from .config import CORS_ORIGINS, QR_TTL_HOURS
-from .database import get_db
+from .database import get_db, is_postgres_configured, is_unique_violation
 from .deps import get_current_user, require_roles
 from .security import (
     create_access_token,
-    generate_qr_token,
+    derive_qr_token,
+    generate_qr_pass,
     hash_password,
     hash_qr_token,
     make_qr_data_url,
@@ -82,6 +83,13 @@ class PublicVisitRequest(BaseModel):
     expected_time: str | None = Field(default=None, max_length=10)
 
 
+class VisitorVisitRequest(BaseModel):
+    employee_id: int
+    purpose: str = Field(min_length=3, max_length=300)
+    visit_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    expected_time: str | None = Field(default=None, max_length=10)
+
+
 class DecisionRequest(BaseModel):
     decision_note: str | None = Field(default=None, max_length=300)
 
@@ -126,9 +134,39 @@ class UserCreate(BaseModel):
 # ---------------------------------------------------------------------------
 def _notify(conn, user_id: int, visit_id: int | None, title: str, message: str) -> None:
     conn.execute(
-        "INSERT INTO notifications (user_id, visit_id, title, message) VALUES (?, ?, ?, ?)",
+        "INSERT INTO notifications (user_id, visit_id, title, message) VALUES (%s, %s, %s, %s)",
         (user_id, visit_id, title, message),
     )
+
+
+def _insert_id(conn, sql: str, params: tuple) -> int:
+    return conn.execute(sql, params).fetchone()["id"]
+
+
+def _parse_utc(value) -> datetime:
+    """Normalize PostgreSQL TIMESTAMPTZ datetime or SQLite 'YYYY-MM-DD HH:MM:SS' text to UTC datetime."""
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    text = str(value).strip().replace("T", " ").replace("Z", "")
+    if "+" in text[10:]:
+        return datetime.fromisoformat(str(value)).astimezone(timezone.utc)
+    return datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+
+
+def _format_utc(value) -> str:
+    if value is None:
+        return ""
+    return _parse_utc(value).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _validate_visit_date(visit_date_str: str) -> str:
+    try:
+        parsed = datetime.strptime(visit_date_str, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid visit_date (expected YYYY-MM-DD)")
+    if parsed < date.today():
+        raise HTTPException(status_code=422, detail="visit_date cannot be in the past")
+    return visit_date_str
 
 
 def _compute_qr_expiry(now_utc: datetime, visit_date: str) -> datetime:
@@ -141,32 +179,34 @@ def _compute_qr_expiry(now_utc: datetime, visit_date: str) -> datetime:
 
 
 def _issue_or_rotate_qr(conn, visit_id: int) -> dict:
-    """Create a fresh QR token, persist ONLY its SHA-256 hash, and return the raw token + PNG data URL."""
-    visit_row = conn.execute("SELECT visit_date FROM visits WHERE id = ?", (visit_id,)).fetchone()
-    raw_token, token_hash = generate_qr_token()
+    """Create/rotate a QR pass using HMAC-SHA256 + random pass_nonce. Never stores the raw token in DB."""
+    visit_row = conn.execute("SELECT visit_date FROM visits WHERE id = %s", (visit_id,)).fetchone()
+    pass_nonce, raw_token, token_hash = generate_qr_pass(visit_id)
     now_utc = datetime.now(timezone.utc)
     generated_at = now_utc.strftime("%Y-%m-%d %H:%M:%S")
     expires_at = _compute_qr_expiry(now_utc, visit_row["visit_date"]).strftime("%Y-%m-%d %H:%M:%S")
 
-    existing = conn.execute("SELECT id FROM qr_passes WHERE visit_id = ?", (visit_id,)).fetchone()
+    existing = conn.execute("SELECT id FROM qr_passes WHERE visit_id = %s", (visit_id,)).fetchone()
     if existing:
         conn.execute(
             """
             UPDATE qr_passes
-            SET token_hash = ?, generated_at = ?, expires_at = ?, revoked_at = NULL
-            WHERE visit_id = ?
+            SET token_hash = %s, pass_nonce = %s, generated_at = %s, expires_at = %s, revoked_at = NULL
+            WHERE visit_id = %s
             """,
-            (token_hash, generated_at, expires_at, visit_id),
+            (token_hash, pass_nonce, generated_at, expires_at, visit_id),
         )
         pass_id = existing["id"]
     else:
-        pass_id = conn.execute(
+        pass_id = _insert_id(
+            conn,
             """
-            INSERT INTO qr_passes (visit_id, token_hash, generated_at, expires_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO qr_passes (visit_id, token_hash, pass_nonce, generated_at, expires_at)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING id
             """,
-            (visit_id, token_hash, generated_at, expires_at),
-        ).lastrowid
+            (visit_id, token_hash, pass_nonce, generated_at, expires_at),
+        )
 
     return {
         "qr_pass_id": pass_id,
@@ -184,6 +224,7 @@ def _get_visit_with_joins(conn, visit_id: int):
         SELECT v.*,
                vis.name AS visitor_name, vis.phone AS visitor_phone,
                vis.email AS visitor_email, vis.organization AS visitor_organization,
+               vis.user_id AS visitor_user_id,
                e.name AS employee_name, e.employee_code, e.user_id AS employee_user_id,
                e.current_availability AS host_availability,
                d.name AS department_name, d.code AS department_code,
@@ -194,7 +235,7 @@ def _get_visit_with_joins(conn, visit_id: int):
         JOIN employees e ON e.id = v.employee_id
         JOIN departments d ON d.id = e.department_id
         LEFT JOIN qr_passes qp ON qp.visit_id = v.id
-        WHERE v.id = ?
+        WHERE v.id = %s
         """,
         (visit_id,),
     ).fetchone()
@@ -205,12 +246,12 @@ def _get_visit_with_joins(conn, visit_id: int):
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "database": "postgres" if is_postgres_configured() else "sqlite"}
 
 
 @app.get("/api/public/hosts")
 def list_public_hosts():
-    """List employees and their current availability for the public visitor request form."""
+    """List active employees and their current availability for visit request forms."""
     with get_db() as conn:
         rows = conn.execute(
             """
@@ -228,42 +269,55 @@ def list_public_hosts():
 
 @app.post("/api/public/visits", status_code=status.HTTP_201_CREATED)
 def submit_public_visit(body: PublicVisitRequest):
-    """Create/reuse a visitor (matched by phone) and create a pending visit request."""
-    clean_phone = body.phone.strip()
+    """Create/reuse a visitor (matched by normalized phone) and create a pending visit request."""
+    clean_phone = normalize_phone(body.phone)
+    if not (7 <= len(clean_phone) <= 15):
+        raise HTTPException(status_code=422, detail="Phone number must contain 7 to 15 digits")
+    _validate_visit_date(body.visit_date)
+
     with get_db() as conn:
         host = conn.execute(
-            "SELECT id, user_id, name, current_availability FROM employees WHERE id = ?",
+            """
+            SELECT e.id, e.user_id, e.name, e.current_availability
+            FROM employees e
+            JOIN users u ON u.id = e.user_id
+            WHERE e.id = %s AND u.is_active = 1
+            """,
             (body.employee_id,),
         ).fetchone()
         if not host:
-            raise HTTPException(status_code=404, detail="Selected host employee not found")
+            raise HTTPException(status_code=404, detail="Selected host employee not found or inactive")
 
-        visitor = conn.execute("SELECT id FROM visitors WHERE phone = ?", (clean_phone,)).fetchone()
+        visitor = conn.execute("SELECT id, user_id FROM visitors WHERE phone = %s", (clean_phone,)).fetchone()
         if visitor:
+            # Never let an unauthenticated request overwrite a registered visitor account's details.
             visitor_id = visitor["id"]
-            conn.execute(
-                """
-                UPDATE visitors
-                SET name = ?, email = COALESCE(?, email),
-                    organization = COALESCE(?, organization),
-                    id_proof_type = COALESCE(?, id_proof_type),
-                    id_proof_last4 = COALESCE(?, id_proof_last4)
-                WHERE id = ?
-                """,
-                (
-                    body.visitor_name.strip(),
-                    body.email.strip() if body.email else None,
-                    body.organization.strip() if body.organization else None,
-                    body.id_proof_type,
-                    body.id_proof_last4.strip() if body.id_proof_last4 else None,
-                    visitor_id,
-                ),
-            )
+            if visitor["user_id"] is None:
+                conn.execute(
+                    """
+                    UPDATE visitors
+                    SET name = %s, email = COALESCE(%s, email),
+                        organization = COALESCE(%s, organization),
+                        id_proof_type = COALESCE(%s, id_proof_type),
+                        id_proof_last4 = COALESCE(%s, id_proof_last4)
+                    WHERE id = %s
+                    """,
+                    (
+                        body.visitor_name.strip(),
+                        body.email.strip() if body.email else None,
+                        body.organization.strip() if body.organization else None,
+                        body.id_proof_type,
+                        body.id_proof_last4.strip() if body.id_proof_last4 else None,
+                        visitor_id,
+                    ),
+                )
         else:
-            visitor_id = conn.execute(
+            visitor_id = _insert_id(
+                conn,
                 """
                 INSERT INTO visitors (name, phone, email, organization, id_proof_type, id_proof_last4)
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING id
                 """,
                 (
                     body.visitor_name.strip(),
@@ -273,15 +327,17 @@ def submit_public_visit(body: PublicVisitRequest):
                     body.id_proof_type,
                     body.id_proof_last4.strip() if body.id_proof_last4 else None,
                 ),
-            ).lastrowid
+            )
 
-        visit_id = conn.execute(
+        visit_id = _insert_id(
+            conn,
             """
             INSERT INTO visits (visitor_id, employee_id, purpose, visit_date, expected_time)
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING id
             """,
             (visitor_id, body.employee_id, body.purpose.strip(), body.visit_date, body.expected_time),
-        ).lastrowid
+        )
 
         _notify(
             conn,
@@ -309,11 +365,11 @@ def register_visitor(body: VisitorRegisterRequest):
         raise HTTPException(status_code=422, detail="Phone number must contain 7 to 15 digits")
 
     with get_db() as conn:
-        if conn.execute("SELECT 1 FROM users WHERE lower(email) = ?", (clean_email,)).fetchone():
+        if conn.execute("SELECT 1 FROM users WHERE LOWER(email) = %s", (clean_email,)).fetchone():
             raise HTTPException(status_code=409, detail="An account with this email already exists")
 
         existing_visitor = conn.execute(
-            "SELECT id, user_id FROM visitors WHERE phone = ?", (clean_phone,)
+            "SELECT id, user_id FROM visitors WHERE phone = %s", (clean_phone,)
         ).fetchone()
         if existing_visitor:
             if existing_visitor["user_id"] is not None:
@@ -326,14 +382,17 @@ def register_visitor(body: VisitorRegisterRequest):
                 ),
             )
 
-        user_id = conn.execute(
-            "INSERT INTO users (email, password_hash, full_name, role) VALUES (?, ?, ?, 'visitor')",
+        user_id = _insert_id(
+            conn,
+            "INSERT INTO users (email, password_hash, full_name, role) VALUES (%s, %s, %s, 'visitor') RETURNING id",
             (clean_email, hash_password(body.password), body.full_name.strip()),
-        ).lastrowid
-        visitor_id = conn.execute(
+        )
+        visitor_id = _insert_id(
+            conn,
             """
             INSERT INTO visitors (user_id, name, phone, email, organization, id_proof_type, id_proof_last4)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
             """,
             (
                 user_id,
@@ -344,7 +403,7 @@ def register_visitor(body: VisitorRegisterRequest):
                 body.id_proof_type,
                 body.id_proof_last4.strip() if body.id_proof_last4 else None,
             ),
-        ).lastrowid
+        )
 
     token = create_access_token(user_id, "visitor")
     return {
@@ -373,13 +432,13 @@ def login(body: LoginRequest):
 
     with get_db() as conn:
         if "@" in raw_identifier:
-            where_sql = "lower(u.email) = lower(?)"
+            where_sql = "LOWER(u.email) = LOWER(%s)"
             lookup_value = raw_identifier
         else:
             clean_phone = normalize_phone(raw_identifier)
             if not clean_phone:
                 raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email, phone, or password")
-            where_sql = "vis.phone = ?"
+            where_sql = "vis.phone = %s"
             lookup_value = clean_phone
 
         user = conn.execute(
@@ -412,6 +471,148 @@ def me(user: dict = Depends(get_current_user)):
 
 
 # ---------------------------------------------------------------------------
+# Authenticated Visitor Portal Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/api/visitor/visits")
+def list_my_visitor_visits(user: dict = Depends(require_roles("visitor"))):
+    """Return ONLY visits belonging to the authenticated visitor account (never raw QR tokens)."""
+    if not user.get("visitor_id"):
+        raise HTTPException(status_code=403, detail="No visitor profile linked to this account")
+
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT v.id, v.purpose, v.visit_date, v.expected_time,
+                   v.approval_status, v.visit_status, v.decision_note,
+                   v.decided_at, v.checked_in_at, v.checked_out_at, v.created_at,
+                   e.name AS employee_name, e.designation AS employee_designation,
+                   d.name AS department_name, d.code AS department_code, d.location AS department_location,
+                   qp.id AS qr_pass_id, qp.generated_at AS qr_generated_at,
+                   qp.expires_at AS qr_expires_at, qp.revoked_at AS qr_revoked_at,
+                   CASE WHEN qp.pass_nonce IS NOT NULL THEN 1 ELSE 0 END AS qr_retrievable
+            FROM visits v
+            JOIN employees e ON e.id = v.employee_id
+            JOIN departments d ON d.id = e.department_id
+            LEFT JOIN qr_passes qp ON qp.visit_id = v.id
+            WHERE v.visitor_id = %s
+            ORDER BY v.id DESC
+            """,
+            (user["visitor_id"],),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/visitor/visits", status_code=status.HTTP_201_CREATED)
+def submit_visitor_visit(body: VisitorVisitRequest, user: dict = Depends(require_roles("visitor"))):
+    """Submit a pending visit request linked directly to the authenticated visitor account."""
+    if not user.get("visitor_id"):
+        raise HTTPException(status_code=403, detail="No visitor profile linked to this account")
+    _validate_visit_date(body.visit_date)
+
+    with get_db() as conn:
+        host = conn.execute(
+            """
+            SELECT e.id, e.user_id, e.name
+            FROM employees e
+            JOIN users u ON u.id = e.user_id
+            WHERE e.id = %s AND u.is_active = 1
+            """,
+            (body.employee_id,),
+        ).fetchone()
+        if not host:
+            raise HTTPException(status_code=404, detail="Selected host employee not found or inactive")
+
+        visit_id = _insert_id(
+            conn,
+            """
+            INSERT INTO visits (visitor_id, employee_id, purpose, visit_date, expected_time)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING id
+            """,
+            (user["visitor_id"], body.employee_id, body.purpose.strip(), body.visit_date, body.expected_time),
+        )
+        _notify(
+            conn,
+            host["user_id"],
+            visit_id,
+            "New visit request",
+            f"{user['full_name']} requested a visit on {body.visit_date} ({body.purpose.strip()}).",
+        )
+        created = _get_visit_with_joins(conn, visit_id)
+    return dict(created)
+
+
+@app.get("/api/visitor/visits/{visit_id}/qr")
+def get_my_visit_qr(visit_id: int, user: dict = Depends(require_roles("visitor"))):
+    """Return the active QR pass PNG for an approved visit owned by the logged-in visitor."""
+    if not user.get("visitor_id"):
+        raise HTTPException(status_code=403, detail="No visitor profile linked to this account")
+
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT v.id AS visit_id, v.visitor_id, v.purpose, v.visit_date, v.expected_time,
+                   v.approval_status, v.visit_status,
+                   vis.name AS visitor_name, vis.organization AS visitor_organization,
+                   e.name AS employee_name, d.name AS department_name, d.code AS department_code,
+                   qp.id AS qr_pass_id, qp.token_hash, qp.pass_nonce,
+                   qp.generated_at, qp.expires_at, qp.revoked_at
+            FROM visits v
+            JOIN visitors vis ON vis.id = v.visitor_id
+            JOIN employees e ON e.id = v.employee_id
+            JOIN departments d ON d.id = e.department_id
+            LEFT JOIN qr_passes qp ON qp.visit_id = v.id
+            WHERE v.id = %s
+            """,
+            (visit_id,),
+        ).fetchone()
+
+    if not row or row["visitor_id"] != user["visitor_id"]:
+        raise HTTPException(status_code=404, detail="Visit not found")
+    if row["approval_status"] != "approved":
+        raise HTTPException(status_code=409, detail="QR pass is only available after approval")
+    if row["visit_status"] in ("cancelled", "checked_out", "expired"):
+        raise HTTPException(status_code=409, detail=f"QR pass is no longer active (visit is {row['visit_status']})")
+    if not row["qr_pass_id"]:
+        raise HTTPException(status_code=404, detail="No QR pass has been issued for this visit")
+    if row["revoked_at"] is not None:
+        raise HTTPException(status_code=409, detail="QR pass has been revoked")
+    if _parse_utc(row["expires_at"]) <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=409, detail="QR pass has expired")
+    if not row["pass_nonce"]:
+        raise HTTPException(
+            status_code=409,
+            detail="This legacy pass cannot be reconstructed. Ask the host employee to reissue the QR pass.",
+        )
+
+    raw_token = derive_qr_token(row["visit_id"], row["pass_nonce"])
+    if hash_qr_token(raw_token) != row["token_hash"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Pass key mismatch (QR secret may have changed). Ask the host employee to reissue the QR pass.",
+        )
+
+    return {
+        "qr_pass_id": row["qr_pass_id"],
+        "visit_id": row["visit_id"],
+        "qr_data_url": make_qr_data_url(raw_token),
+        "generated_at": _format_utc(row["generated_at"]),
+        "expires_at": _format_utc(row["expires_at"]),
+        "visit": {
+            "visitor_name": row["visitor_name"],
+            "visitor_organization": row["visitor_organization"],
+            "employee_name": row["employee_name"],
+            "department_name": row["department_name"],
+            "department_code": row["department_code"],
+            "visit_date": row["visit_date"],
+            "expected_time": row["expected_time"],
+            "purpose": row["purpose"],
+            "visit_status": row["visit_status"],
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # Dashboard Summary
 # ---------------------------------------------------------------------------
 @app.get("/api/dashboard")
@@ -420,30 +621,40 @@ def dashboard(user: dict = Depends(get_current_user)):
         params: tuple = ()
         scope_sql = ""
         if user["role"] == "employee" and user["employee_id"]:
-            scope_sql = "WHERE employee_id = ?"
+            scope_sql = "WHERE employee_id = %s"
             params = (user["employee_id"],)
+        elif user["role"] == "visitor" and user.get("visitor_id"):
+            scope_sql = "WHERE visitor_id = %s"
+            params = (user["visitor_id"],)
 
-        total_visits = conn.execute(f"SELECT COUNT(*) FROM visits {scope_sql}", params).fetchone()[0]
+        total_visits = conn.execute(f"SELECT COUNT(*) AS cnt FROM visits {scope_sql}", params).fetchone()["cnt"]
         pending_visits = conn.execute(
-            f"SELECT COUNT(*) FROM visits {'WHERE employee_id = ? AND' if scope_sql else 'WHERE'} approval_status = 'pending'",
+            f"SELECT COUNT(*) AS cnt FROM visits {'WHERE employee_id = %s AND' if user['role'] == 'employee' and user['employee_id'] else ('WHERE visitor_id = %s AND' if user['role'] == 'visitor' and user.get('visitor_id') else 'WHERE')} approval_status = 'pending'",
             params,
-        ).fetchone()[0]
+        ).fetchone()["cnt"]
         approved_visits = conn.execute(
-            f"SELECT COUNT(*) FROM visits {'WHERE employee_id = ? AND' if scope_sql else 'WHERE'} approval_status = 'approved'",
+            f"SELECT COUNT(*) AS cnt FROM visits {'WHERE employee_id = %s AND' if user['role'] == 'employee' and user['employee_id'] else ('WHERE visitor_id = %s AND' if user['role'] == 'visitor' and user.get('visitor_id') else 'WHERE')} approval_status = 'approved'",
             params,
-        ).fetchone()[0]
+        ).fetchone()["cnt"]
         checked_in_now = conn.execute(
-            f"SELECT COUNT(*) FROM visits {'WHERE employee_id = ? AND' if scope_sql else 'WHERE'} visit_status = 'checked_in'",
+            f"SELECT COUNT(*) AS cnt FROM visits {'WHERE employee_id = %s AND' if user['role'] == 'employee' and user['employee_id'] else ('WHERE visitor_id = %s AND' if user['role'] == 'visitor' and user.get('visitor_id') else 'WHERE')} visit_status = 'checked_in'",
             params,
-        ).fetchone()[0]
+        ).fetchone()["cnt"]
 
         unread_notifications = conn.execute(
-            "SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0",
+            "SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = %s AND is_read = 0",
             (user["id"],),
-        ).fetchone()[0]
-        total_scans = conn.execute("SELECT COUNT(*) FROM scan_events").fetchone()[0]
-        denied_scans = conn.execute("SELECT COUNT(*) FROM scan_events WHERE result = 'denied'").fetchone()[0]
-        total_visitors = conn.execute("SELECT COUNT(*) FROM visitors").fetchone()[0]
+        ).fetchone()["cnt"]
+        if user["role"] == "visitor":
+            total_scans = 0
+            denied_scans = 0
+            total_visitors = 1 if user.get("visitor_id") else 0
+        else:
+            total_scans = conn.execute("SELECT COUNT(*) AS cnt FROM scan_events").fetchone()["cnt"]
+            denied_scans = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM scan_events WHERE result = 'denied'"
+            ).fetchone()["cnt"]
+            total_visitors = conn.execute("SELECT COUNT(*) AS cnt FROM visitors").fetchone()["cnt"]
 
     return {
         "total_visits": total_visits,
@@ -470,13 +681,16 @@ def list_visits(
     params: list = []
 
     if user["role"] == "employee":
-        clauses.append("v.employee_id = ?")
+        clauses.append("v.employee_id = %s")
         params.append(user["employee_id"])
+    elif user["role"] == "visitor":
+        clauses.append("v.visitor_id = %s")
+        params.append(user["visitor_id"])
     if approval_status:
-        clauses.append("v.approval_status = ?")
+        clauses.append("v.approval_status = %s")
         params.append(approval_status)
     if visit_status:
-        clauses.append("v.visit_status = ?")
+        clauses.append("v.visit_status = %s")
         params.append(visit_status)
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -525,8 +739,8 @@ def approve_visit(visit_id: int, body: DecisionRequest, user: dict = Depends(req
             """
             UPDATE visits
             SET approval_status = 'approved', visit_status = 'scheduled',
-                decision_by_user_id = ?, decision_note = ?, decided_at = ?
-            WHERE id = ?
+                decision_by_user_id = %s, decision_note = %s, decided_at = %s
+            WHERE id = %s
             """,
             (user["id"], body.decision_note, utc_now_iso(), visit_id),
         )
@@ -548,6 +762,14 @@ def approve_visit(visit_id: int, body: DecisionRequest, user: dict = Depends(req
             "QR pass ready",
             f"Pass generated for {visit['visitor_name']} (expires {qr_info['expires_at']} UTC).",
         )
+        if visit["visitor_user_id"]:
+            _notify(
+                conn,
+                visit["visitor_user_id"],
+                visit_id,
+                "Visit approved — QR pass available",
+                f"Your visit with {visit['employee_name']} on {visit['visit_date']} is approved. Open My Visits to view your QR pass.",
+            )
         updated = _get_visit_with_joins(conn, visit_id)
     return {"visit": dict(updated), "qr_pass": qr_info}
 
@@ -566,11 +788,20 @@ def reject_visit(visit_id: int, body: DecisionRequest, user: dict = Depends(requ
             """
             UPDATE visits
             SET approval_status = 'rejected', visit_status = 'cancelled',
-                decision_by_user_id = ?, decision_note = ?, decided_at = ?
-            WHERE id = ?
+                decision_by_user_id = %s, decision_note = %s, decided_at = %s
+            WHERE id = %s
             """,
             (user["id"], body.decision_note, utc_now_iso(), visit_id),
         )
+        if visit["visitor_user_id"]:
+            note_suffix = f" Note: {body.decision_note}" if body.decision_note else ""
+            _notify(
+                conn,
+                visit["visitor_user_id"],
+                visit_id,
+                "Visit request rejected",
+                f"Your request to meet {visit['employee_name']} on {visit['visit_date']} was rejected.{note_suffix}",
+            )
         updated = _get_visit_with_joins(conn, visit_id)
     return dict(updated)
 
@@ -590,22 +821,30 @@ def cancel_visit(visit_id: int, body: DecisionRequest, user: dict = Depends(requ
             """
             UPDATE visits
             SET approval_status = 'cancelled', visit_status = 'cancelled',
-                decision_by_user_id = ?, decision_note = ?, decided_at = ?
-            WHERE id = ?
+                decision_by_user_id = %s, decision_note = %s, decided_at = %s
+            WHERE id = %s
             """,
             (user["id"], body.decision_note, now, visit_id),
         )
         conn.execute(
-            "UPDATE qr_passes SET revoked_at = ? WHERE visit_id = ? AND revoked_at IS NULL",
+            "UPDATE qr_passes SET revoked_at = %s WHERE visit_id = %s AND revoked_at IS NULL",
             (now, visit_id),
         )
+        if visit["visitor_user_id"]:
+            _notify(
+                conn,
+                visit["visitor_user_id"],
+                visit_id,
+                "Visit cancelled",
+                f"Your visit with {visit['employee_name']} on {visit['visit_date']} has been cancelled and the QR pass revoked.",
+            )
         updated = _get_visit_with_joins(conn, visit_id)
     return dict(updated)
 
 
 @app.post("/api/visits/{visit_id}/qr/reissue")
 def reissue_qr(visit_id: int, user: dict = Depends(require_roles("admin", "employee"))):
-    """Rotate token_hash for an approved visit (immediately invalidating any previous QR code)."""
+    """Rotate pass_nonce + token_hash for an approved visit (immediately invalidating any previous QR code)."""
     with get_db() as conn:
         visit = _get_visit_with_joins(conn, visit_id)
         if not visit:
@@ -615,6 +854,14 @@ def reissue_qr(visit_id: int, user: dict = Depends(require_roles("admin", "emplo
             raise HTTPException(status_code=409, detail="QR pass can only be issued for active approved visits")
 
         qr_info = _issue_or_rotate_qr(conn, visit_id)
+        if visit["visitor_user_id"]:
+            _notify(
+                conn,
+                visit["visitor_user_id"],
+                visit_id,
+                "QR pass reissued",
+                f"A new QR pass was issued for your visit on {visit['visit_date']}. Your previous pass is no longer valid.",
+            )
     return {"qr_pass": qr_info}
 
 
@@ -625,7 +872,8 @@ def reissue_qr(visit_id: int, user: dict = Depends(require_roles("admin", "emplo
 def scan_qr_pass(body: ScanRequest, user: dict = Depends(require_roles("security", "admin"))):
     """Validate a raw QR token by SHA-256 hash and record every allowed OR denied attempt."""
     token_hash = hash_qr_token(body.token)
-    now_str = utc_now_iso()
+    now_utc = datetime.now(timezone.utc)
+    now_str = now_utc.strftime("%Y-%m-%d %H:%M:%S")
 
     with get_db() as conn:
         row = conn.execute(
@@ -633,6 +881,7 @@ def scan_qr_pass(body: ScanRequest, user: dict = Depends(require_roles("security
             SELECT qp.id AS qr_pass_id, qp.expires_at, qp.revoked_at,
                    v.id AS visit_id, v.approval_status, v.visit_status, v.visit_date,
                    vis.name AS visitor_name, vis.organization AS visitor_organization,
+                   vis.user_id AS visitor_user_id,
                    e.name AS employee_name, e.user_id AS employee_user_id,
                    d.name AS department_name
             FROM qr_passes qp
@@ -640,7 +889,7 @@ def scan_qr_pass(body: ScanRequest, user: dict = Depends(require_roles("security
             JOIN visitors vis ON vis.id = v.visitor_id
             JOIN employees e ON e.id = v.employee_id
             JOIN departments d ON d.id = e.department_id
-            WHERE qp.token_hash = ?
+            WHERE qp.token_hash = %s
             """,
             (token_hash,),
         ).fetchone()
@@ -662,52 +911,84 @@ def scan_qr_pass(body: ScanRequest, user: dict = Depends(require_roles("security
             }
             if row["revoked_at"] is not None:
                 reason = "QR pass has been revoked"
-            elif row["expires_at"] <= now_str:
+            elif _parse_utc(row["expires_at"]) <= now_utc:
                 reason = "QR pass has expired"
             elif row["approval_status"] != "approved" or row["visit_status"] == "cancelled":
                 reason = "Visit is not approved or has been cancelled"
             elif body.event_type == "entry" and row["visit_status"] == "scheduled":
-                result = "allowed"
-                reason = "Entry permitted"
-                conn.execute(
-                    "UPDATE visits SET visit_status = 'checked_in', checked_in_at = ? WHERE id = ?",
+                cur = conn.execute(
+                    """
+                    UPDATE visits
+                    SET visit_status = 'checked_in', checked_in_at = %s
+                    WHERE id = %s AND visit_status = 'scheduled'
+                    """,
                     (now_str, row["visit_id"]),
                 )
-                _notify(
-                    conn,
-                    row["employee_user_id"],
-                    row["visit_id"],
-                    "Visitor checked in",
-                    f"{row['visitor_name']} entered via {body.gate_name or 'Main Gate'}.",
-                )
+                if cur.rowcount == 1:
+                    result = "allowed"
+                    reason = "Entry permitted"
+                    _notify(
+                        conn,
+                        row["employee_user_id"],
+                        row["visit_id"],
+                        "Visitor checked in",
+                        f"{row['visitor_name']} entered via {body.gate_name or 'Main Gate'}.",
+                    )
+                    if row["visitor_user_id"]:
+                        _notify(
+                            conn,
+                            row["visitor_user_id"],
+                            row["visit_id"],
+                            "Checked in",
+                            f"Entry recorded at {body.gate_name or 'Main Gate'}.",
+                        )
+                else:
+                    reason = "Visitor status changed concurrently — scan denied"
             elif body.event_type == "entry" and row["visit_status"] == "checked_in":
                 reason = "Visitor is already checked in"
             elif body.event_type == "entry" and row["visit_status"] == "checked_out":
                 reason = "Visit already completed (checked out)"
             elif body.event_type == "exit" and row["visit_status"] == "checked_in":
-                result = "allowed"
-                reason = "Exit recorded"
-                conn.execute(
-                    "UPDATE visits SET visit_status = 'checked_out', checked_out_at = ? WHERE id = ?",
+                cur = conn.execute(
+                    """
+                    UPDATE visits
+                    SET visit_status = 'checked_out', checked_out_at = %s
+                    WHERE id = %s AND visit_status = 'checked_in'
+                    """,
                     (now_str, row["visit_id"]),
                 )
-                _notify(
-                    conn,
-                    row["employee_user_id"],
-                    row["visit_id"],
-                    "Visitor checked out",
-                    f"{row['visitor_name']} exited via {body.gate_name or 'Main Gate'}.",
-                )
+                if cur.rowcount == 1:
+                    result = "allowed"
+                    reason = "Exit recorded"
+                    _notify(
+                        conn,
+                        row["employee_user_id"],
+                        row["visit_id"],
+                        "Visitor checked out",
+                        f"{row['visitor_name']} exited via {body.gate_name or 'Main Gate'}.",
+                    )
+                    if row["visitor_user_id"]:
+                        _notify(
+                            conn,
+                            row["visitor_user_id"],
+                            row["visit_id"],
+                            "Checked out",
+                            f"Exit recorded at {body.gate_name or 'Main Gate'}.",
+                        )
+                else:
+                    reason = "Visitor status changed concurrently — scan denied"
             elif body.event_type == "exit" and row["visit_status"] != "checked_in":
                 reason = f"Cannot exit when visit status is '{row['visit_status']}'"
 
-        scan_id = conn.execute(
+        scan_id = _insert_id(
+            conn,
             """
             INSERT INTO scan_events (qr_pass_id, scanned_by_user_id, event_type, result, reason, gate_name, scanned_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
             """,
             (qr_pass_id, user["id"], body.event_type, result, reason, body.gate_name, now_str),
-        ).lastrowid
+        )
 
     return {
         "scan_id": scan_id,
@@ -745,7 +1026,7 @@ def list_scan_events(user: dict = Depends(require_roles("security", "admin"))):
 # Employee Availability & History Logs
 # ---------------------------------------------------------------------------
 @app.get("/api/availability/employees")
-def list_employees_availability(user: dict = Depends(get_current_user)):
+def list_employees_availability(user: dict = Depends(require_roles("admin", "employee", "security"))):
     with get_db() as conn:
         rows = conn.execute(
             """
@@ -769,28 +1050,30 @@ def update_availability(body: AvailabilityUpdateRequest, user: dict = Depends(re
         raise HTTPException(status_code=400, detail="employee_id is required")
 
     with get_db() as conn:
-        emp = conn.execute("SELECT id, name FROM employees WHERE id = ?", (target_employee_id,)).fetchone()
+        emp = conn.execute("SELECT id, name FROM employees WHERE id = %s", (target_employee_id,)).fetchone()
         if not emp:
             raise HTTPException(status_code=404, detail="Employee not found")
 
         conn.execute(
-            "UPDATE employees SET current_availability = ? WHERE id = ?",
+            "UPDATE employees SET current_availability = %s WHERE id = %s",
             (body.status, target_employee_id),
         )
-        log_id = conn.execute(
+        log_id = _insert_id(
+            conn,
             """
             INSERT INTO availability_logs (employee_id, changed_by_user_id, status, reason, effective_until)
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING id
             """,
             (target_employee_id, user["id"], body.status, body.reason, body.effective_until),
-        ).lastrowid
+        )
         created = conn.execute(
             """
             SELECT al.*, e.name AS employee_name, e.employee_code, u.full_name AS changed_by_name
             FROM availability_logs al
             JOIN employees e ON e.id = al.employee_id
             JOIN users u ON u.id = al.changed_by_user_id
-            WHERE al.id = ?
+            WHERE al.id = %s
             """,
             (log_id,),
         ).fetchone()
@@ -798,7 +1081,7 @@ def update_availability(body: AvailabilityUpdateRequest, user: dict = Depends(re
 
 
 @app.get("/api/availability/logs")
-def list_availability_logs(user: dict = Depends(get_current_user)):
+def list_availability_logs(user: dict = Depends(require_roles("admin", "employee", "security"))):
     with get_db() as conn:
         if user["role"] == "employee":
             rows = conn.execute(
@@ -807,7 +1090,7 @@ def list_availability_logs(user: dict = Depends(get_current_user)):
                 FROM availability_logs al
                 JOIN employees e ON e.id = al.employee_id
                 JOIN users u ON u.id = al.changed_by_user_id
-                WHERE al.employee_id = ?
+                WHERE al.employee_id = %s
                 ORDER BY al.id DESC
                 """,
                 (user["employee_id"],),
@@ -833,7 +1116,7 @@ def list_availability_logs(user: dict = Depends(get_current_user)):
 def list_notifications(user: dict = Depends(get_current_user)):
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 100",
+            "SELECT * FROM notifications WHERE user_id = %s ORDER BY id DESC LIMIT 100",
             (user["id"],),
         ).fetchall()
     return [dict(r) for r in rows]
@@ -843,7 +1126,7 @@ def list_notifications(user: dict = Depends(get_current_user)):
 def mark_notification_read(notification_id: int, user: dict = Depends(get_current_user)):
     with get_db() as conn:
         row = conn.execute(
-            "UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ? RETURNING id",
+            "UPDATE notifications SET is_read = 1 WHERE id = %s AND user_id = %s RETURNING id",
             (notification_id, user["id"]),
         ).fetchone()
         if not row:
@@ -854,7 +1137,7 @@ def mark_notification_read(notification_id: int, user: dict = Depends(get_curren
 @app.post("/api/notifications/read-all")
 def mark_all_notifications_read(user: dict = Depends(get_current_user)):
     with get_db() as conn:
-        conn.execute("UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0", (user["id"],))
+        conn.execute("UPDATE notifications SET is_read = 1 WHERE user_id = %s AND is_read = 0", (user["id"],))
     return {"status": "ok"}
 
 
@@ -880,14 +1163,15 @@ def list_departments(user: dict = Depends(require_roles("admin"))):
 def create_department(body: DepartmentCreate, user: dict = Depends(require_roles("admin"))):
     try:
         with get_db() as conn:
-            dept_id = conn.execute(
-                "INSERT INTO departments (name, code, location) VALUES (?, ?, ?)",
+            dept_id = _insert_id(
+                conn,
+                "INSERT INTO departments (name, code, location) VALUES (%s, %s, %s) RETURNING id",
                 (body.name.strip(), body.code.strip().upper(), body.location),
-            ).lastrowid
-            row = conn.execute("SELECT * FROM departments WHERE id = ?", (dept_id,)).fetchone()
+            )
+            row = conn.execute("SELECT * FROM departments WHERE id = %s", (dept_id,)).fetchone()
         return dict(row)
     except Exception as exc:
-        if "UNIQUE constraint failed" in str(exc):
+        if is_unique_violation(exc):
             raise HTTPException(status_code=409, detail="Department name or code already exists")
         raise
 
@@ -896,23 +1180,26 @@ def create_department(body: DepartmentCreate, user: dict = Depends(require_roles
 def create_employee(body: EmployeeCreate, user: dict = Depends(require_roles("admin"))):
     try:
         with get_db() as conn:
-            dept = conn.execute("SELECT id FROM departments WHERE id = ?", (body.department_id,)).fetchone()
+            dept = conn.execute("SELECT id FROM departments WHERE id = %s", (body.department_id,)).fetchone()
             if not dept:
                 raise HTTPException(status_code=404, detail="Department not found")
 
-            new_user_id = conn.execute(
-                "INSERT INTO users (email, password_hash, full_name, role) VALUES (?, ?, ?, 'employee')",
+            new_user_id = _insert_id(
+                conn,
+                "INSERT INTO users (email, password_hash, full_name, role) VALUES (%s, %s, %s, 'employee') RETURNING id",
                 (body.email.strip().lower(), hash_password(body.password), body.full_name.strip()),
-            ).lastrowid
-            emp_id = conn.execute(
+            )
+            emp_id = _insert_id(
+                conn,
                 """
                 INSERT INTO employees (user_id, department_id, employee_code, name, designation)
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING id
                 """,
                 (new_user_id, body.department_id, body.employee_code.strip().upper(), body.full_name.strip(), body.designation.strip()),
-            ).lastrowid
+            )
             conn.execute(
-                "INSERT INTO availability_logs (employee_id, changed_by_user_id, status, reason) VALUES (?, ?, 'available', 'Account created')",
+                "INSERT INTO availability_logs (employee_id, changed_by_user_id, status, reason) VALUES (%s, %s, 'available', 'Account created')",
                 (emp_id, user["id"]),
             )
             row = conn.execute(
@@ -921,7 +1208,7 @@ def create_employee(body: EmployeeCreate, user: dict = Depends(require_roles("ad
                 FROM employees e
                 JOIN users u ON u.id = e.user_id
                 JOIN departments d ON d.id = e.department_id
-                WHERE e.id = ?
+                WHERE e.id = %s
                 """,
                 (emp_id,),
             ).fetchone()
@@ -929,7 +1216,7 @@ def create_employee(body: EmployeeCreate, user: dict = Depends(require_roles("ad
     except HTTPException:
         raise
     except Exception as exc:
-        if "UNIQUE constraint failed" in str(exc):
+        if is_unique_violation(exc):
             raise HTTPException(status_code=409, detail="Email or employee code already exists")
         raise
 
@@ -947,17 +1234,18 @@ def list_users(user: dict = Depends(require_roles("admin"))):
 def create_staff_user(body: UserCreate, user: dict = Depends(require_roles("admin"))):
     try:
         with get_db() as conn:
-            new_id = conn.execute(
-                "INSERT INTO users (email, password_hash, full_name, role) VALUES (?, ?, ?, ?)",
+            new_id = _insert_id(
+                conn,
+                "INSERT INTO users (email, password_hash, full_name, role) VALUES (%s, %s, %s, %s) RETURNING id",
                 (body.email.strip().lower(), hash_password(body.password), body.full_name.strip(), body.role),
-            ).lastrowid
+            )
             row = conn.execute(
-                "SELECT id, email, full_name, role, is_active, created_at FROM users WHERE id = ?",
+                "SELECT id, email, full_name, role, is_active, created_at FROM users WHERE id = %s",
                 (new_id,),
             ).fetchone()
         return dict(row)
     except Exception as exc:
-        if "UNIQUE constraint failed" in str(exc):
+        if is_unique_violation(exc):
             raise HTTPException(status_code=409, detail="Email already exists")
         raise
 
