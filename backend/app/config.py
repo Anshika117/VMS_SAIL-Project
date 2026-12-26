@@ -14,6 +14,7 @@ except ImportError:
 
 # Supabase PostgreSQL URI (e.g. postgresql://postgres.<ref>:<pwd>@...supabase.com:5432/postgres?sslmode=require)
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+REQUIRE_POSTGRES = os.getenv("VMS_REQUIRE_POSTGRES", "").strip().lower() in ("1", "true", "yes")
 DB_PATH = Path(os.getenv("VMS_DB_PATH", str(BASE_DIR / "vms.db")))
 SECRET_KEY = os.getenv("VMS_SECRET_KEY", "dev-secret-change-in-production-sail-vms")
 # Separate key for HMAC QR pass derivation (key separation: rotating JWT key won't break active QR passes)

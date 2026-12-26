@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from .config import DATABASE_URL, DB_PATH
+from .config import DATABASE_URL, DB_PATH, REQUIRE_POSTGRES
 
 SQLITE_SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 POSTGRES_SCHEMA_PATH = Path(__file__).resolve().parent / "schema_postgres.sql"
@@ -102,6 +102,10 @@ def _connect_sqlite(db_path: Path | None = None) -> _SqliteCompatConn:
 def connect(db_path: Path | None = None):
     if db_path is None and is_postgres_configured():
         return _connect_postgres(DATABASE_URL)
+    if db_path is None and REQUIRE_POSTGRES:
+        raise RuntimeError(
+            "DATABASE_URL is missing or not a PostgreSQL URI, and VMS_REQUIRE_POSTGRES=1 (refusing SQLite fallback)."
+        )
     return _connect_sqlite(db_path)
 
 
